@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+# OpenCode V2 Manager - Persian interactive CLI
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import urllib.request
+import urllib.error
+from getpass import getpass
+from pathlib import Path
+
+CONFIG = Path("/root/.config/opencode/opencode.json")
+ENV_FILE = Path("/etc/opencode-server.env")
+SERVICE = "opencode-server"
+
+def pause():
+    input("\nبرای ادامه Enter بزنید...")
+
+def read_env():
+    values = {}
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            try:
+                parsed = shlex.split(v, posix=True)
+                values[k.strip()] = parsed[0] if parsed else ""
+            except ValueError:
+                values[k.strip()] = v.strip().strip('"').strip("'")
+    return values
+
+def write_env(values):
+    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for k, v in sorted(values.items()):
+        safe = str(v).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+        lines.append(f'{k}="{safe}"')
+    tmp = ENV_FILE.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(ENV_FILE)
+    os.chmod(ENV_FILE, 0o600)
+
+def load_config():
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    if not CONFIG.exists():
+        return {}
+    raw = CONFIG.read_text(encoding="utf-8")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"فایل تنظیمات JSON معتبر نیست: {e}\n"
+            "اگر فایل شما JSONC یا دارای کامنت است، ابتدا از آن نسخه پشتیبان بگیرید "
+            "و کامنت‌ها را حذف کنید؛ پنل برای جلوگیری از خراب شدن تنظیمات آن را تغییر نمی‌دهد."
+        )
+    if not isinstance(data, dict):
+        raise RuntimeError("ساختار فایل opencode.json باید یک شیء JSON باشد.")
+    return data
+
+def save_config(data):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    if CONFIG.exists():
+        backup = CONFIG.with_name("opencode.json.backup")
+        backup.write_text(CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(backup, 0o600)
+    tmp = CONFIG.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(CONFIG)
+    os.chmod(CONFIG, 0o600)
+
+def provider_key(provider_id):
+    clean = re.sub(r"[^A-Za-z0-9]", "_", provider_id).upper()
+    return f"OPENCODE_{clean}_API_KEY"
+
+def normalize_base(url):
+    url = url.strip().rstrip("/")
+    if not re.match(r"^https?://", url, re.I):
+        raise ValueError("آدرس API باید با http:// یا https:// شروع شود.")
+    return url
+
+def fetch_models(base_url, api_key):
+    base = normalize_base(base_url)
+    if base.endswith("/v1"):
+        urls = [base + "/models", base[:-3] + "/v1/models"]
+    else:
+        urls = [base + "/v1/models", base + "/models"]
+    errors = []
+    for url in dict.fromkeys(urls):
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json",
+                     "User-Agent": "OpenCode-V2-Manager/1.0"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            items = payload.get("data", payload) if isinstance(payload, dict) else payload
+            if isinstance(items, dict):
+                items = items.get("data", [])
+            if isinstance(items, list):
+                ids = []
+                for item in items:
+                    if isinstance(item, str):
+                        model_id = item
+                    elif isinstance(item, dict):
+                        model_id = item.get("id") or item.get("name")
+                    else:
+                        model_id = None
+                    if model_id and str(model_id) not in ids:
+                        ids.append(str(model_id))
+                if ids:
+                    return ids, url
+                errors.append(f"{url}: پاسخ دریافت شد اما فهرست مدل قابل تشخیص نبود.")
+            else:
+                errors.append(f"{url}: قالب پاسخ پشتیبانی نمی‌شود.")
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+    raise RuntimeError("دریافت فهرست مدل‌ها ناموفق بود:\n- " + "\n- ".join(errors))
+
+def add_provider():
+    print("\n--- افزودن API جدید ---")
+    name = input("نام نمایشی سرویس‌دهنده: ").strip()
+    if not name:
+        print("نام نمی‌تواند خالی باشد."); return
+    provider_id = input("شناسه انگلیسی (مثلاً myprovider): ").strip().lower()
+    provider_id = re.sub(r"[^a-z0-9_-]", "-", provider_id).strip("-_")
+    if not provider_id:
+        print("شناسه نامعتبر است."); return
+    base = input("Base URL (مثلاً https://api.example.com/v1): ").strip()
+    try:
+        base = normalize_base(base)
+    except ValueError as e:
+        print(e); return
+    key = getpass("API Key (هنگام تایپ نمایش داده نمی‌شود): ").strip()
+    if not key:
+        print("کلید API خالی است."); return
+    print("\nدر حال دریافت خودکار مدل‌ها از endpoint استاندارد /models ...")
+    try:
+        models, used_url = fetch_models(base, key)
+    except Exception as e:
+        print(f"\nخطا:\n{e}")
+        print("\nاین قابلیت فقط برای APIهایی کار می‌کند که endpoint سازگار با OpenAI برای فهرست مدل‌ها داشته باشند.")
+        return
+    print(f"\nمدل‌های پیدا شده ({len(models)}) از {used_url}:")
+    for i, model in enumerate(models, 1):
+        print(f"  {i:>3}. {model}")
+    print("\nانتخاب مدل‌ها: شماره‌ها را با کاما وارد کن؛ all برای همه؛ خالی برای لغو.")
+    selection = input("انتخاب: ").strip().lower()
+    if not selection:
+        print("لغو شد."); return
+    if selection == "all":
+        chosen = models
+    else:
+        try:
+            indexes = sorted(set(int(x.strip()) for x in selection.split(",")))
+            if any(i < 1 or i > len(models) for i in indexes):
+                raise ValueError()
+            chosen = [models[i-1] for i in indexes]
+        except ValueError:
+            print("انتخاب نامعتبر است."); return
+    try:
+        cfg = load_config()
+        providers = cfg.setdefault("providers", {})
+        if not isinstance(providers, dict):
+            raise RuntimeError("بخش providers در تنظیمات ساختار معتبری ندارد.")
+        env_name = provider_key(provider_id)
+        envs = read_env()
+        envs[env_name] = key
+        providers[provider_id] = {
+            "name": name,
+            "env": [env_name],
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": base},
+            "models": {mid: {"name": mid} for mid in chosen}
+        }
+        save_config(cfg)
+        write_env(envs)
+        print(f"\nسرویس‌دهنده «{name}» با {len(chosen)} مدل ذخیره شد.")
+        print("شناسه مدل‌ها در OpenCode:")
+        for mid in chosen:
+            print(f"  {provider_id}/{mid}")
+        print("\nبرای اعمال تنظیمات، سرویس را از منوی اصلی Restart کن.")
+    except Exception as e:
+        print(f"ذخیره‌سازی ناموفق بود: {e}")
+
+def list_providers():
+    try:
+        cfg = load_config()
+        providers = cfg.get("providers", {})
+        if not providers:
+            print("\nهنوز APIای ثبت نشده است."); return
+        print("\n--- سرویس‌دهنده‌ها و مدل‌ها ---")
+        for pid, info in providers.items():
+            print(f"\n[{pid}] {info.get('name', pid)}")
+            print(f"  Base URL: {info.get('settings', {}).get('baseURL', '—')}")
+            for mid in info.get("models", {}):
+                print(f"  - {pid}/{mid}")
+    except Exception as e:
+        print(f"خطا: {e}")
+
+def delete_provider():
+    list_providers()
+    pid = input("\nشناسه سرویس‌دهنده برای حذف: ").strip()
+    if not pid: return
+    try:
+        cfg = load_config()
+        providers = cfg.get("providers", {})
+        if pid not in providers:
+            print("این شناسه پیدا نشد."); return
+        env_name = provider_key(pid)
+        del providers[pid]
+        envs = read_env()
+        envs.pop(env_name, None)
+        save_config(cfg)
+        write_env(envs)
+        print(f"سرویس‌دهنده {pid} و کلید ذخیره‌شده آن حذف شدند.")
+        print("اگر متغیر کلید را در جای دیگری با نام متفاوت ذخیره کرده‌اید، آن را جداگانه بررسی کنید.")
+    except Exception as e:
+        print(f"خطا: {e}")
+
+def change_api_key():
+    list_providers()
+    pid = input("\nشناسه سرویس‌دهنده: ").strip()
+    if not pid: return
+    try:
+        cfg = load_config()
+        info = cfg.get("providers", {}).get(pid)
+        if not info:
+            print("سرویس‌دهنده پیدا نشد."); return
+        env_name = (info.get("env") or [provider_key(pid)])[0]
+        new_key = getpass("کلید API جدید: ").strip()
+        if not new_key:
+            print("کلید خالی پذیرفته نیست."); return
+        envs = read_env()
+        envs[env_name] = new_key
+        write_env(envs)
+        print("کلید API به‌روزرسانی شد. سرویس را Restart کن.")
+    except Exception as e:
+        print(f"خطا: {e}")
+
+def set_password():
+    print("\nنام کاربری داخلی OpenCode قابل تغییر نیست و همیشه opencode است.")
+    first = getpass("رمز عبور جدید (حداقل 16 کاراکتر): ")
+    second = getpass("تکرار رمز عبور: ")
+    if len(first) < 16:
+        print("رمز باید حداقل 16 کاراکتر باشد."); return
+    if first != second:
+        print("دو رمز یکسان نیستند."); return
+    envs = read_env()
+    envs["OPENCODE_PASSWORD"] = first
+    write_env(envs)
+    print("رمز عبور ذخیره شد. برای اعمال آن سرویس را Restart کن.")
+
+def service_action(action):
+    try:
+        subprocess.run(["systemctl", action, SERVICE], check=True)
+        print(f"دستور {action} برای سرویس ارسال شد.")
+    except subprocess.CalledProcessError as e:
+        print(f"اجرای دستور ناموفق بود: {e}")
+    except FileNotFoundError:
+        print("systemctl در این سیستم پیدا نشد.")
+
+def status():
+    subprocess.run(["systemctl", "--no-pager", "--full", "status", SERVICE])
+
+def menu():
+    if os.geteuid() != 0:
+        print("این پنل باید با دسترسی root اجرا شود."); sys.exit(1)
+    while True:
+        print("""
+=================================================
+             OpenCode V2 Manager
+=================================================
+  1) افزودن API و دریافت خودکار فهرست مدل‌ها
+  2) نمایش سرویس‌دهنده‌ها و مدل‌ها
+  3) حذف سرویس‌دهنده و کلید API
+  4) تغییر کلید API
+  5) تعیین / تغییر رمز ورود وب
+  6) مشاهده وضعیت سرویس
+  7) راه‌اندازی مجدد سرویس
+  0) خروج
+-------------------------------------------------""")
+        choice = input("انتخاب شما: ").strip()
+        if choice == "1": add_provider(); pause()
+        elif choice == "2": list_providers(); pause()
+        elif choice == "3": delete_provider(); pause()
+        elif choice == "4": change_api_key(); pause()
+        elif choice == "5": set_password(); pause()
+        elif choice == "6": status(); pause()
+        elif choice == "7": service_action("restart"); pause()
+        elif choice == "0": print("خروج."); break
+        else: print("گزینه نامعتبر است.")
+
+if __name__ == "__main__":
+    menu()
